@@ -11,6 +11,120 @@ const hasBraces = v => {
   return index > -1 && v.indexOf('}', index) > -1;
 };
 
+const normalizeMatchOptions = options => {
+  const result = { ...(options || {}) };
+  if (result.crossPlatform === true && typeof result.windows !== 'boolean') {
+    result.windows = true;
+  }
+  if (typeof result.flags === 'string') {
+    result.flags = result.flags.replace(/[gy]/g, '');
+  }
+  return result;
+};
+
+const isNegatedRule = matcher => {
+  return Boolean(matcher && matcher.state && (matcher.state.negated || matcher.state.negatedExtglob));
+};
+
+/**
+ * Compile an ordered ignore-rule set once and evaluate paths without carrying
+ * matching state between calls.
+ *
+ * Rules are evaluated in source order. A leading `!` or negated extglob acts
+ * as an exclusion at its position; a later include can re-include a path.
+ *
+ * @param {String|Array<String>} patterns
+ * @param {Object} [options]
+ * @return {Object}
+ */
+const createIgnoreRuleSet = (patterns, options) => {
+  const ruleOptions = normalizeMatchOptions(options);
+  const rules = [].concat(patterns).map(pattern => {
+    const source = String(pattern);
+    const matcher = picomatch(source, ruleOptions, true);
+    return {
+      source,
+      matcher,
+      negated: isNegatedRule(matcher)
+    };
+  });
+
+  const negatedCount = rules.reduce((count, rule) => count + (rule.negated ? 1 : 0), 0);
+  const onlyNegated = rules.length > 0 && negatedCount === rules.length;
+
+  const evaluate = input => {
+    let included = onlyNegated;
+    let output = input;
+    let lastMatchingIndex = -1;
+
+    for (let index = 0; index < rules.length; index++) {
+      const rule = rules[index];
+      const state = rule.matcher(input, true);
+      output = state.output;
+      const ruleMatched = rule.negated ? !state.isMatch : state.isMatch;
+
+      if (!ruleMatched) continue;
+      lastMatchingIndex = index;
+      included = !rule.negated;
+    }
+
+    return { included, output, lastMatchingIndex };
+  };
+
+  const filterByInputOrder = list => {
+    const items = [].concat(list);
+    const seen = new Set();
+    const matches = [];
+
+    for (const input of items) {
+      const decision = evaluate(input);
+      if (!decision.included || seen.has(decision.output)) continue;
+      seen.add(decision.output);
+      matches.push(decision.output);
+    }
+
+    return matches;
+  };
+
+  const filter = list => {
+    const items = [].concat(list);
+    const omit = new Set();
+    const keep = new Set();
+    const outputs = onlyNegated ? new Set() : null;
+
+    for (const rule of rules) {
+      for (const input of items) {
+        const state = rule.matcher(input, true);
+        if (outputs) outputs.add(state.output);
+
+        const ruleMatched = rule.negated ? !state.isMatch : state.isMatch;
+        if (!ruleMatched) continue;
+
+        if (rule.negated) {
+          omit.add(state.output);
+        } else {
+          omit.delete(state.output);
+          keep.add(state.output);
+        }
+      }
+    }
+
+    const ordered = onlyNegated ? [...outputs] : [...keep];
+    return ordered.filter(output => !omit.has(output));
+  };
+
+  return {
+    rules,
+    onlyNegated,
+    evaluate,
+    filter,
+    filterByInputOrder,
+    match(input) {
+      return evaluate(input).included;
+    }
+  };
+};
+
 /**
  * Returns an array of strings that match one or more glob patterns.
  *
@@ -30,51 +144,19 @@ const hasBraces = v => {
  */
 
 const micromatch = (list, patterns, options) => {
-  patterns = [].concat(patterns);
-  list = [].concat(list);
-
-  let omit = new Set();
-  let keep = new Set();
-  let items = new Set();
-  let negatives = 0;
-
-  let onResult = state => {
-    items.add(state.output);
-    if (options && options.onResult) {
-      options.onResult(state);
-    }
-  };
-
-  for (let i = 0; i < patterns.length; i++) {
-    let isMatch = picomatch(String(patterns[i]), { ...options, onResult }, true);
-    let negated = isMatch.state.negated || isMatch.state.negatedExtglob;
-    if (negated) negatives++;
-
-    for (let item of list) {
-      let matched = isMatch(item, true);
-
-      let match = negated ? !matched.isMatch : matched.isMatch;
-      if (!match) continue;
-
-      if (negated) {
-        omit.add(matched.output);
-      } else {
-        omit.delete(matched.output);
-        keep.add(matched.output);
-      }
-    }
-  }
-
-  let result = negatives === patterns.length ? [...items] : [...keep];
-  let matches = result.filter(item => !omit.has(item));
+  const patternList = [].concat(patterns);
+  const ruleSet = createIgnoreRuleSet(patternList, options);
+  let matches = ruleSet.filter(list);
 
   if (options && matches.length === 0) {
     if (options.failglob === true) {
-      throw new Error(`No matches found for "${patterns.join(', ')}"`);
+      throw new Error(`No matches found for "${patternList.join(', ')}"`);
     }
 
     if (options.nonull === true || options.nullglob === true) {
-      return options.unescape ? patterns.map(p => p.replace(/\\/g, '')) : patterns;
+      return options.unescape
+        ? patternList.map(pattern => String(pattern).replace(/\\/g, ''))
+        : patternList;
     }
   }
 
@@ -106,7 +188,7 @@ micromatch.match = micromatch;
  * @api public
  */
 
-micromatch.matcher = (pattern, options) => picomatch(pattern, options);
+micromatch.matcher = (pattern, options) => picomatch(pattern, normalizeMatchOptions(options));
 
 /**
  * Returns true if **any** of the given glob `patterns` match the specified `string`.
@@ -125,7 +207,7 @@ micromatch.matcher = (pattern, options) => picomatch(pattern, options);
  * @api public
  */
 
-micromatch.isMatch = (str, patterns, options) => picomatch(patterns, options)(str);
+micromatch.isMatch = (str, patterns, options) => picomatch(patterns, normalizeMatchOptions(options))(str);
 
 /**
  * Backwards compatibility
@@ -263,9 +345,10 @@ micromatch.matchKeys = (obj, patterns, options) => {
 
 micromatch.some = (list, patterns, options) => {
   let items = [].concat(list);
+  const matchOptions = normalizeMatchOptions(options);
 
   for (let pattern of [].concat(patterns)) {
-    let isMatch = picomatch(String(pattern), options);
+    let isMatch = picomatch(String(pattern), matchOptions);
     if (items.some(item => isMatch(item))) {
       return true;
     }
@@ -299,9 +382,10 @@ micromatch.some = (list, patterns, options) => {
 
 micromatch.every = (list, patterns, options) => {
   let items = [].concat(list);
+  const matchOptions = normalizeMatchOptions(options);
 
   for (let pattern of [].concat(patterns)) {
-    let isMatch = picomatch(String(pattern), options);
+    let isMatch = picomatch(String(pattern), matchOptions);
     if (!items.every(item => isMatch(item))) {
       return false;
     }
@@ -471,4 +555,10 @@ micromatch.braceExpand = (pattern, options) => {
 
 // exposed for tests
 micromatch.hasBraces = hasBraces;
+micromatch.createIgnoreRuleSet = createIgnoreRuleSet;
+micromatch.IgnoreRuleSet = createIgnoreRuleSet;
+micromatch.createIgnoreMatcher = (patterns, options) => {
+  const ruleSet = createIgnoreRuleSet(patterns, options);
+  return input => ruleSet.match(input);
+};
 module.exports = micromatch;
